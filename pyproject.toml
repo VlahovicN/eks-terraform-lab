@@ -1,0 +1,13 @@
+[tool.pytest.ini_options]
+testpaths = ["scripts", "apps"]
+pythonpath = ["scripts", "apps/app2-consumer"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["send_sqs_load", "lab_cleanup_check", "consumer"]

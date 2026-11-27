@@ -93,6 +93,9 @@ Inside `eks-lab-manifests` there are further waves: `ClusterSecretStore` and `EC
 | `k8s-gitops-manifests/eso/` | `ClusterSecretStore` + `ExternalSecret` pulling from SSM Parameter Store |
 | `k8s-gitops-manifests/app1/` | Static 3-replica deployment + PDB, consumes the ESO-managed secret |
 | `k8s-gitops-manifests/app2/` | KEDA-scaled deployment + `ScaledObject`/`TriggerAuthentication` + PDB |
+| `apps/app2-consumer/` | Python SQS consumer for `app2`: `consumer.py`, `Dockerfile`, tests. Built into an image by CI and pushed to `ghcr.io` |
+| `scripts/` | Python helpers: `send_sqs_load.py` (load generator for the KEDA/Karpenter test) and `lab_cleanup_check.py` (finds resources still costing money after `terraform destroy`), with `pytest` tests |
+| `.github/workflows/` | `ci.yaml` (Terraform, YAML, Python, manifest checks) and `app2-image.yaml` (builds and pushes the consumer image) |
 | `bootstrap.sh` | End-to-end: `terraform apply`, kubeconfig, then applies the root `Application`; ArgoCD does the rest |
 
 ## Key design decisions
@@ -169,7 +172,9 @@ The most useful part of this repo isn't the happy path, it's what broke and how 
 | ArgoCD GitOps: App-of-Apps, sync waves, Karpenter + ESO + KEDA + apps | Done, verified end-to-end on a fresh cluster |
 | Live Karpenter multi-node scaling test (SQS burst to 9 pods, 3 nodes) | Blocked on AWS account vCPU quota (see above) |
 | Kustomize | Deliberately skipped, not a prerequisite for ArgoCD and low value for a single-cluster lab |
-| CI (`terraform fmt`/`validate`, `tflint`, `yamllint`, `kubeconform`) | Done, runs on every push (GitHub Actions) |
+| CI (`terraform fmt`/`validate`, `tflint`, `yamllint`, `kubeconform`, `ruff`, `pytest`) | Done, runs on every push (GitHub Actions) |
+| Python helpers (`scripts/`: load generator, cleanup check) | Done, covered by `pytest` (moto) |
+| `app2` consumer (Python, Docker image on `ghcr.io`) | Code, tests and Dockerfile done, verified in a local container against a mock SQS. Not yet wired into the `app2` Deployment, which still runs the placeholder |
 
 ## Running it
 
@@ -192,15 +197,36 @@ kubectl port-forward svc/argocd-server -n argocd 8080:443
 kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d
 ```
 
-To exercise `app2`'s autoscaling once it's deployed:
+### Python helpers
+
+One-time setup of a virtual environment, then the tests (they use a fake in-memory AWS, so no credentials are needed):
 
 ```bash
-for i in $(seq 1 45); do
-  aws sqs send-message \
-    --queue-url https://sqs.us-east-1.amazonaws.com/<your-account-id>/eks-lab-app2-queue \
-    --message-body "test-$i" --profile <your-profile> --region us-east-1
-done
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r scripts/requirements-dev.txt
+pytest
 ```
+
+To exercise `app2`'s autoscaling once it's deployed, send a burst of messages and watch the queue depth:
+
+```bash
+python scripts/send_sqs_load.py --count 45 --profile <your-profile> --watch
+```
+
+### Running the consumer locally
+
+The consumer image can be tried without a cluster, against the real queue (it exists while the cluster's Terraform is applied). Credentials are passed as environment variables, since the container runs as a non-root user without your `~/.aws` directory:
+
+```bash
+docker build -t app2-consumer apps/app2-consumer
+docker run --rm \
+  --env-file <(aws configure export-credentials --profile <your-profile> --format env-no-export) \
+  -e AWS_DEFAULT_REGION=us-east-1 \
+  -e QUEUE_URL=https://sqs.us-east-1.amazonaws.com/<your-account-id>/eks-lab-app2-queue \
+  app2-consumer
+```
+
+Inside the cluster no credentials are configured at all: EKS Pod Identity injects them and boto3 picks them up.
 
 ### Cost and cleanup
 
@@ -208,11 +234,14 @@ A running cluster costs roughly **$0.30/hour** (EKS control plane, four `t3.medi
 
 ```bash
 terraform -chdir=terraform-eks-infra destroy
+python scripts/lab_cleanup_check.py --profile <your-profile>   # read-only: lists anything still costing money
 ```
+
+The second command matters because nodes launched by Karpenter are not in the Terraform state, so `destroy` does not remove them.
 
 ## Known limitations
 
-- The `app1`/`app2` containers are placeholder `alpine:latest` (`sleep infinity`). The point of this lab is the platform plumbing (autoscaling, secrets, IAM, GitOps), not application logic.
+- The `app1`/`app2` containers in the cluster are still placeholder `alpine:latest` (`sleep infinity`). A real `app2` consumer exists in `apps/app2-consumer/` but is not deployed yet. The point of this lab is the platform plumbing (autoscaling, secrets, IAM, GitOps), not application logic.
 - `k8s-gitops-manifests/app2/scaledobject-app2.yaml` has this lab's AWS account ID baked into the SQS queue URL. That's not a secret (account IDs show up in every ARN and CloudTrail entry regardless), just swap it for your own if you reuse this manifest.
 - `bootstrap.sh` has hardcoded absolute paths and an AWS profile name, and the ArgoCD `repoURL` points at the original repo (see "Running it").
 - The CRD-before-CR ordering relies on sync waves plus the custom `Application` health check. A failed automated sync is not retried for the same commit, so if something goes wrong on first bootstrap, a manual sync is needed.

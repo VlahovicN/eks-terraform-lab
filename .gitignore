@@ -17,7 +17,14 @@ override.tf.json
 # Claude Code working directory (agent worktrees, session state) - not part of the project
 .claude/
 
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+
 # Personal working notes (kept locally, not part of the published project)
 CLAUDE.md
+UCENJE.md
 terraform-eks-infra/beleske.txt
 terraform-eks-infra/koraci.txt

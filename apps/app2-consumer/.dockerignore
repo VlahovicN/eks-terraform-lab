@@ -1,0 +1,10 @@
+# Keep the build context small and the image free of things it does not need.
+# Everything not listed here is sent to the Docker daemon on `docker build`.
+tests/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+Dockerfile
+.dockerignore
