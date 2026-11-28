@@ -98,6 +98,27 @@ Inside `eks-lab-manifests` there are further waves: `ClusterSecretStore` and `EC
 | `.github/workflows/` | `ci.yaml` (Terraform, YAML, Python, manifest checks) and `app2-image.yaml` (builds and pushes the consumer image) |
 | `bootstrap.sh` | End-to-end: `terraform apply`, kubeconfig, then applies the root `Application`; ArgoCD does the rest |
 
+## CI/CD and the consumer image
+
+Two GitHub Actions workflows live in `.github/workflows/`:
+
+- **`ci.yaml`** runs on every push to `main` and on every pull request. It has four independent jobs: `terraform` (`fmt -check`, `validate`, `tflint`), `yaml` (`yamllint`), `python` (`ruff` + `pytest`, with the AWS calls faked by `moto`) and `kubernetes-manifests` (`kubeconform`; custom resources have no schema here and are skipped). It only checks, it never changes or pushes anything.
+- **`app2-image.yaml`** builds `apps/app2-consumer/` into a Docker image. It only runs when the consumer code or the workflow itself changes. On a pull request it just builds, to catch a broken `Dockerfile` before merging. On `main` it also logs in to `ghcr.io` with the built-in `GITHUB_TOKEN` and pushes `ghcr.io/vlahovicn/app2-consumer:<short-sha>`, so every image maps to exactly one commit (there is no `latest`).
+
+The image reaches the cluster through git, like everything else: after a new image is built, its tag is updated by hand in `k8s-gitops-manifests/app2/deploy-app2.yaml`, and ArgoCD rolls it out. The tag only needs a bump when the consumer code changed. The package is public on `ghcr.io`, so the cluster pulls it without an image pull secret.
+
+```mermaid
+flowchart LR
+    A["git push<br/>apps/app2-consumer/"] --> B["app2-image.yaml<br/>build + push"]
+    B --> C["ghcr.io/vlahovicn/<br/>app2-consumer:short-sha"]
+    C --> D["bump tag in<br/>deploy-app2.yaml"]
+    D --> E["ArgoCD syncs<br/>app2 pods"]
+```
+
+### The consumer (`apps/app2-consumer/consumer.py`)
+
+A small Python worker that KEDA scales by queue depth. It is configured through environment variables only (`QUEUE_URL` is required; `WORK_SECONDS` and `WAIT_TIME_SECONDS` have defaults). It takes **one message at a time** with SQS long polling, "processes" it (a short sleep standing in for real work) and deletes it only after it succeeded. A malformed message is dropped, because retrying can never fix it. Any other error leaves the message in the queue, and SQS makes it visible again after the visibility timeout. On `SIGTERM` (sent by Kubernetes on scale-down, node drain or rollout) it finishes the message in progress and exits cleanly, so a scale-down never abandons a half-processed message. The container runs as a non-root user (uid 10001), and its AWS credentials come from EKS Pod Identity.
+
 ## Key design decisions
 
 - **GitOps with App-of-Apps and sync waves.** One root `Application` points at `argocd/apps/`, and each child carries a `sync-wave` annotation so operators and their CRDs (`karpenter-crd`, `external-secrets`, `keda`: wave 0) are `Healthy` before the controller (`karpenter`: wave 1) and before the custom resources that need those CRDs (`eks-lab-manifests`: wave 2). For the parent to actually wait on a child, ArgoCD needs a custom Lua health check for `Application` objects, set in `terraform-eks-infra/argocd.tf`.
@@ -147,6 +168,29 @@ What this confirms:
 - `app1` runs 3/3 on a Karpenter-provisioned node. `app2` sits at 0 replicas with the `ScaledObject` `Ready=True, Active=False` outside the cron window and with an empty queue, as designed.
 - Karpenter provisioned one node per pool in response to pending pods, with no manual action.
 
+### Live test: SQS burst against the real consumer
+
+After `python scripts/send_sqs_load.py --count 45`, KEDA scaled `app2` to its maximum of 9 replicas (`HPA` target `2334m/5` while messages were still queued). Three pods started on the one `priority` node and drained the queue, five seconds per message:
+
+```text
+2026-11-28 05:13:08,628 INFO processing message id=28
+2026-11-28 05:13:13,628 INFO finished message id=28
+```
+
+The other six pods stayed `Pending`: Karpenter tried to launch a second `priority` node and EC2 refused it, which Karpenter logged as:
+
+```text
+failed launching nodeclaim ... VcpuLimitExceeded: You have requested more vCPU capacity than your current vCPU limit of 8 allows for the instance bucket that the specified instance type belongs to.
+```
+
+Once the queue was empty, `app2` scaled back to 0 pods.
+
+What this confirms:
+
+- The consumer image from `ghcr.io` runs in the cluster and reaches SQS through EKS Pod Identity, with no credentials configured in the pod.
+- KEDA reacts to queue depth and scales `app2` to 9 and back to 0.
+- The limit on this account is the 8 vCPU EC2 quota, not the NodePool limits (10 vCPU).
+
 ## Real-world debugging notes
 
 The most useful part of this repo isn't the happy path, it's what broke and how it got diagnosed:
@@ -170,11 +214,11 @@ The most useful part of this repo isn't the happy path, it's what broke and how 
 | `app2` + KEDA (Cron + SQS `ScaledObject`) | Done |
 | PodDisruptionBudgets | Done |
 | ArgoCD GitOps: App-of-Apps, sync waves, Karpenter + ESO + KEDA + apps | Done, verified end-to-end on a fresh cluster |
-| Live Karpenter multi-node scaling test (SQS burst to 9 pods, 3 nodes) | Blocked on AWS account vCPU quota (see above) |
+| Live Karpenter multi-node scaling test (SQS burst to 9 pods, 3 nodes) | Partially verified: KEDA scaled `app2` to 9 pods, but Karpenter could add only one `app2` node because of the account's 8 vCPU quota (`VcpuLimitExceeded`), so the remaining pods stayed `Pending` |
 | Kustomize | Deliberately skipped, not a prerequisite for ArgoCD and low value for a single-cluster lab |
 | CI (`terraform fmt`/`validate`, `tflint`, `yamllint`, `kubeconform`, `ruff`, `pytest`) | Done, runs on every push (GitHub Actions) |
 | Python helpers (`scripts/`: load generator, cleanup check) | Done, covered by `pytest` (moto) |
-| `app2` consumer (Python, Docker image on `ghcr.io`) | Code, tests and Dockerfile done, verified in a local container against a mock SQS. Not yet wired into the `app2` Deployment, which still runs the placeholder |
+| `app2` consumer (Python, Docker image on `ghcr.io`) | Done, verified on a live cluster: the pods process SQS messages and KEDA scales them 0 to 9 and back. The image tag in `deploy-app2.yaml` is bumped by hand when the consumer code changes |
 
 ## Running it
 
@@ -241,11 +285,11 @@ The second command matters because nodes launched by Karpenter are not in the Te
 
 ## Known limitations
 
-- The `app1`/`app2` containers in the cluster are still placeholder `alpine:latest` (`sleep infinity`). A real `app2` consumer exists in `apps/app2-consumer/` but is not deployed yet. The point of this lab is the platform plumbing (autoscaling, secrets, IAM, GitOps), not application logic.
+- `app1` is still a placeholder `alpine:latest` container (`sleep infinity`). `app2` runs the real consumer from `apps/app2-consumer/`. The point of this lab is the platform plumbing (autoscaling, secrets, IAM, GitOps), not application logic.
 - `k8s-gitops-manifests/app2/scaledobject-app2.yaml` has this lab's AWS account ID baked into the SQS queue URL. That's not a secret (account IDs show up in every ARN and CloudTrail entry regardless), just swap it for your own if you reuse this manifest.
 - `bootstrap.sh` has hardcoded absolute paths and an AWS profile name, and the ArgoCD `repoURL` points at the original repo (see "Running it").
 - The CRD-before-CR ordering relies on sync waves plus the custom `Application` health check. A failed automated sync is not retried for the same commit, so if something goes wrong on first bootstrap, a manual sync is needed.
-- The live "Karpenter scales to 3 nodes" test is code-complete but unverified end-to-end, pending the AWS quota increase described above.
+- The live "Karpenter scales to 3 nodes" test could only be verified up to one `app2` node: Karpenter logged `VcpuLimitExceeded` for the next one (the account's vCPU limit is 8, and the quota increase was denied, see the debugging notes above). `maxReplicaCount` is still 9, so a full burst leaves some pods `Pending` on this account.
 
 ## How this was built
 
