@@ -1,14 +1,14 @@
 name: app2-consumer image
 
 # Builds the app2 consumer image and pushes it to GitHub Container Registry (ghcr.io).
-# Runs only when the consumer code (or this workflow) changes. On pull requests the image is
-# built but not pushed, so a broken Dockerfile is caught before merging.
+# Pushes an image only when the consumer code changes on main (and then updates the image tag in
+# deploy-app2.yaml). On pull requests the image is built but not pushed, so a broken Dockerfile or
+# workflow is caught before merging; a PR that only edits this workflow also triggers that build.
 on:
   push:
     branches: [main]
     paths:
       - "apps/app2-consumer/**"
-      - ".github/workflows/app2-image.yaml"
   pull_request:
     paths:
       - "apps/app2-consumer/**"
@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write # lets the last step commit the new image tag to deploy-app2.yaml (only runs on main)
   packages: write # lets the built-in GITHUB_TOKEN push to ghcr.io - no extra secret needed
 
 jobs:
@@ -49,3 +49,23 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      # Point the Deployment at the image that was just pushed, so ArgoCD rolls it out.
+      # No loop: this commit only touches k8s-gitops-manifests/ (not in the `paths` filter above), and
+      # pushes made with GITHUB_TOKEN never trigger new workflow runs. Side effect: ci.yaml does not
+      # run on this bot commit either.
+      - name: Update image tag in deploy-app2.yaml
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          TAG: ${{ steps.meta.outputs.version }}
+        run: |
+          sed -i -E "s|(image: ghcr.io/vlahovicn/app2-consumer:).*|\1${TAG}|" k8s-gitops-manifests/app2/deploy-app2.yaml
+          if git diff --quiet; then
+            echo "deploy-app2.yaml already uses ${TAG}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Deploy app2-consumer ${TAG}"
+          git pull --rebase origin main
+          git push origin HEAD:main
