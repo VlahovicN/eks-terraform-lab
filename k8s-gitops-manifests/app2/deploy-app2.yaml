@@ -39,8 +39,12 @@ spec:
 
       containers:
       - name: tester
-        image: alpine:latest
-        command: ["/bin/sh", "-c", "sleep infinity"]
+        image: ghcr.io/vlahovicn/app2-consumer:49c218a
+        env:
+          - name: QUEUE_URL
+            value: "https://sqs.us-east-1.amazonaws.com/187313585116/eks-lab-app2-queue"
+          - name: AWS_DEFAULT_REGION
+            value: "us-east-1"
         resources:
           requests:
             cpu: "500m"
