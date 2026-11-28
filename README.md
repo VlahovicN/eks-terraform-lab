@@ -103,15 +103,15 @@ Inside `eks-lab-manifests` there are further waves: `ClusterSecretStore` and `EC
 Two GitHub Actions workflows live in `.github/workflows/`:
 
 - **`ci.yaml`** runs on every push to `main` and on every pull request. It has four independent jobs: `terraform` (`fmt -check`, `validate`, `tflint`), `yaml` (`yamllint`), `python` (`ruff` + `pytest`, with the AWS calls faked by `moto`) and `kubernetes-manifests` (`kubeconform`; custom resources have no schema here and are skipped). It only checks, it never changes or pushes anything.
-- **`app2-image.yaml`** builds `apps/app2-consumer/` into a Docker image. It only runs when the consumer code or the workflow itself changes. On a pull request it just builds, to catch a broken `Dockerfile` before merging. On `main` it also logs in to `ghcr.io` with the built-in `GITHUB_TOKEN` and pushes `ghcr.io/vlahovicn/app2-consumer:<short-sha>`, so every image maps to exactly one commit (there is no `latest`).
+- **`app2-image.yaml`** builds `apps/app2-consumer/` into a Docker image. On `main` it only runs when something under `apps/app2-consumer/` changes. On a pull request it also runs when the workflow itself changes, but it just builds, to catch a broken `Dockerfile` or workflow before merging. On `main` it logs in to `ghcr.io` with the built-in `GITHUB_TOKEN` and pushes `ghcr.io/vlahovicn/app2-consumer:<short-sha>`, so every image maps to exactly one commit (there is no `latest`). Its last step then commits the new tag into `deploy-app2.yaml` (see below).
 
-The image reaches the cluster through git, like everything else: after a new image is built, its tag is updated by hand in `k8s-gitops-manifests/app2/deploy-app2.yaml`, and ArgoCD rolls it out. The tag only needs a bump when the consumer code changed. The package is public on `ghcr.io`, so the cluster pulls it without an image pull secret.
+The image reaches the cluster through git, like everything else: after pushing the image, the workflow's last step rewrites the tag in `k8s-gitops-manifests/app2/deploy-app2.yaml` and commits it to `main` as `github-actions[bot]` (`Deploy app2-consumer <short-sha>`), and ArgoCD rolls it out. There is no loop: that commit only touches `k8s-gitops-manifests/`, which is outside the workflow's `paths` filter, and pushes made with `GITHUB_TOKEN` never trigger new workflow runs. A side effect of the same rule is that `ci.yaml` does not run on the bot's commit. Run `git pull` after each image build, otherwise your next push is rejected. The package is public on `ghcr.io`, so the cluster pulls it without an image pull secret.
 
 ```mermaid
 flowchart LR
     A["git push<br/>apps/app2-consumer/"] --> B["app2-image.yaml<br/>build + push"]
     B --> C["ghcr.io/vlahovicn/<br/>app2-consumer:short-sha"]
-    C --> D["bump tag in<br/>deploy-app2.yaml"]
+    C --> D["bot commits new tag<br/>to deploy-app2.yaml"]
     D --> E["ArgoCD syncs<br/>app2 pods"]
 ```
 
@@ -218,7 +218,7 @@ The most useful part of this repo isn't the happy path, it's what broke and how 
 | Kustomize | Deliberately skipped, not a prerequisite for ArgoCD and low value for a single-cluster lab |
 | CI (`terraform fmt`/`validate`, `tflint`, `yamllint`, `kubeconform`, `ruff`, `pytest`) | Done, runs on every push (GitHub Actions) |
 | Python helpers (`scripts/`: load generator, cleanup check) | Done, covered by `pytest` (moto) |
-| `app2` consumer (Python, Docker image on `ghcr.io`) | Done, verified on a live cluster: the pods process SQS messages and KEDA scales them 0 to 9 and back. The image tag in `deploy-app2.yaml` is bumped by hand when the consumer code changes |
+| `app2` consumer (Python, Docker image on `ghcr.io`) | Done, verified on a live cluster: the pods process SQS messages and KEDA scales them 0 to 9 and back. The image tag in `deploy-app2.yaml` is updated automatically by the image workflow after each build |
 
 ## Running it
 

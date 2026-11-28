@@ -6,7 +6,7 @@ depth, and because every pod actually drains the queue, scale-down is visible to
 Configuration (environment variables):
     QUEUE_URL          required, full SQS queue URL
     WORK_SECONDS       simulated processing time per message (default 5)
-    WAIT_TIME_SECONDS  SQS long-poll wait, 1-20 (default 20) 
+    WAIT_TIME_SECONDS  SQS long-poll wait, 1-20 (default 20)
 
 AWS credentials: nothing to configure. In the pod, EKS Pod Identity injects them and boto3
 picks them up automatically. Locally boto3 uses your normal AWS credential chain.
